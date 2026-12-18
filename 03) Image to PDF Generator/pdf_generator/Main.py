@@ -8,8 +8,9 @@ import shutil
 
 from backend import Helper
 from data.DataStructures import InputData
-from frontend import GUI
-from utils.CommonUtilities import prompt, display_message
+from data.Enums import Action
+from frontend import CLI, GUI
+from utils.CommonUtilities import display_message, yes_no_prompt
 from validators.InputValidator import InputValidator
 
 META_DATA_TITLE_KEY = 'Title'
@@ -22,8 +23,8 @@ PAGE_NOS_CONST = 'PageNos'
 def delete_temp_dir(gui: bool):
     # Remove temporary directory ./temp if it exists
     if os.path.exists("./temp"):
-        if (prompt("Directory temp already exists. It needs to be removed to proceed. "
-                   "Do you want to remove it now?", gui)):
+        if (yes_no_prompt("Directory temp already exists. It needs to be removed to proceed. "
+                          "Do you want to remove it now?", gui)):
             shutil.rmtree("./temp")
         else:
             display_message("Exiting program...", gui)
@@ -41,17 +42,31 @@ def setup_args():
     parser.add_argument('--scaleA4', '-s', help="Scale images to A4 size. Whitespace will be padded if required",
                         action='store_true')
     parser.add_argument('--rotate', '-r', help="Angle in degrees to rotate all the images clockwise (default: 0)",
-                        type=str, default=0)
+                        type=str)
     parser.add_argument('--gui', '-g', help="Start GUI (Graphical User Interface)", action='store_true')
     args = parser.parse_args()
     return args
 
 
-def start_interactor(args):
-    if args.gui:
-        GUI.main(execute_callback)
+def parse_args(args):
+    bookmarks_filepath = args.bookmarks
+    metadata_filepath = args.meta_data
+    images_directory_path = args.directory
+    rotate_angle = args.rotate
+    actions = []
+    if args.scaleA4:
+        actions.append(Action.SCALE_TO_A4)
+    gui = args.gui
+    args_input_data = InputData(bookmarks_filepath, metadata_filepath, images_directory_path, rotate_angle, actions,
+                                gui)
+    return args_input_data
+
+
+def start_interactor(args_input_data):
+    if args_input_data.gui:
+        GUI.main(args_input_data, execute_callback)
     else:
-        print('CLI not yet added')
+        CLI.main(args_input_data, execute_callback)
 
 
 def execute_callback(input_data: InputData):
@@ -63,7 +78,8 @@ def execute_callback(input_data: InputData):
 def main():
     args = setup_args()
     delete_temp_dir(args.gui)
-    start_interactor(args)
+    args_input_data = parse_args(args)
+    start_interactor(args_input_data)
 
 
 if __name__ == '__main__':

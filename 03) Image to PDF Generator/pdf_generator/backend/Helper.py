@@ -8,7 +8,7 @@ import shutil
 from backend.Parser import Parser
 from data.DataStructures import InputData
 from data.Enums import Action
-from utils.CommonUtilities import prompt, execute_cmd
+from utils.CommonUtilities import execute_cmd, yes_no_prompt
 
 
 def rotate_files(directory, degrees):
@@ -19,7 +19,9 @@ def rotate_files(directory, degrees):
     print("Rotating Files complete")
 
 
-def rename_files(directory, title, page_nos, bookmarks_file_name):
+def rename_files(directory, title, page_nos, bookmarks_file_name, gui=False):
+    if title is None:
+        title = 'Image '
     print("Renaming Files")
     i = 0
     os.chdir(directory)
@@ -27,16 +29,16 @@ def rename_files(directory, title, page_nos, bookmarks_file_name):
     num_pages = len(page_nos)
     # Provide a prompt to continue or exit
     if num_files < num_pages:
-        if not prompt("Warning: " + bookmarks_file_name + " lists a total of " + str(
+        if not yes_no_prompt("Warning: " + bookmarks_file_name + " lists a total of " + str(
                 num_pages) + " pages. But the directory '" + directory + "' has only " + str(
-            num_files) + " files. Do you want to proceed? [Y/n]:"):
+            num_files) + " files. Do you want to proceed? [Y/n]:", gui):
             print("Exiting program...")
             exit()
     elif num_files > num_pages:
-        if not prompt("Warning: " + bookmarks_file_name + " lists a total of " + str(
+        if not yes_no_prompt("Warning: " + bookmarks_file_name + " lists a total of " + str(
                 num_pages) + " pages. But the directory '" + directory + "' has " + str(
             num_files) + " files. First " + str(
-            num_pages) + " files will be renamed. Do you want to proceed? [Y/n]:"):
+            num_pages) + " files will be renamed. Do you want to proceed? [Y/n]:", gui):
             print("Exiting program...")
             exit()
 
@@ -107,8 +109,8 @@ def convert_to_a4(directory, file_name, new_width, new_height):
 
 
 def copy_to_scaled_images(directory):
+    os.mkdir("./temp/scaled_images")
     for filename in sorted(os.listdir(directory)):
-        # Todo: This line iving error. Fix it
         shutil.copy(os.path.join(directory, filename), './temp/scaled_images/')
 
 
@@ -134,16 +136,24 @@ def merge_files():
     print("Merging complete")
 
 
-def add_bookmarks(title, meta_data):
+def add_bookmarks(meta_data):
     cmd = "pdftk ./temp/merged.pdf dump_data > ./temp/meta_data.txt"
     os.system(cmd)
     # Append additional meta-data and bookmarks to existing meta-data
     meta_data_file = open("./temp/meta_data.txt", 'a')
     meta_data_file.writelines("%s\n" % item for item in meta_data)
     meta_data_file.close()
-    title1 = title.replace(" ", "\ ")
-    cmd = "pdftk ./temp/merged.pdf update_info ./temp/meta_data.txt output " + title1 + ".pdf"
+    cmd = "pdftk ./temp/merged.pdf update_info ./temp/meta_data.txt output ./temp/bookmarked.pdf"
     os.system(cmd)
+
+
+def copy_final_file(title: str):
+    if title is None:
+        title = 'output'
+    if os.path.exists('./temp/bookmarked.pdf'):
+        shutil.copy('./temp/bookmarked.pdf', title + '.pdf')
+    elif os.path.exists('./temp/merged.pdf'):
+        shutil.copy('./temp/merged.pdf', title + '.pdf')
 
 
 def clean():
@@ -158,21 +168,23 @@ def main(input_data: InputData):
     if Action.RENAME_IMAGES in input_data.actions:
         title = parser.get_title()
         page_numbers = parser.get_page_numbers()
-        rename_files(input_data.images_directory_path, title, page_numbers, input_data.bookmarks_filepath)
+        rename_files(input_data.images_directory_path, title, page_numbers, input_data.bookmarks_filepath,
+                     input_data.gui)
     os.mkdir("./temp")
     if Action.SCALE_TO_A4 in input_data.actions:
         scale_to_a4(input_data.images_directory_path)
-    else:
+    elif Action.CONVERT_TO_PDF in input_data.actions:
         copy_to_scaled_images(input_data.images_directory_path)
     if Action.CONVERT_TO_PDF in input_data.actions:
         convert_to_pdf(input_data.images_directory_path)
     if Action.MERGE_PDF in input_data.actions:
         merge_files()
     if Action.ADD_BOOKMARKS in input_data.actions:
-        title = parser.get_title()
         pdf_bookmarks = parser.get_pdf_bookmarks()
-        add_bookmarks(title, pdf_bookmarks)
+        add_bookmarks(pdf_bookmarks)
     if Action.CLEAN_TEMP_FILES in input_data.actions:
+        title = parser.get_title()
+        copy_final_file(title)
         clean()
     if Action.NOTIFY_COMPLETION in input_data.actions:
         print("Process Complete")
