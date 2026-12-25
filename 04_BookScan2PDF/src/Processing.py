@@ -2,7 +2,8 @@
 Core image-processing utilities for the BookScan2PDF pipeline.
 
 Handles PDF loading, page-quad detection, perspective rectification,
-and PDF saving. These functions are shared across the GUI modules.
+cover-box painting, page-size unification and PDF saving. These functions
+are shared across the GUI modules.
 """
 
 import argparse
@@ -20,21 +21,51 @@ this_filename = this_filepath.stem
 root_dirpath = this_filepath.parent.parent
 
 
+# ──────────────────────────────────────────────────────────────────────
+# PDF loading
+# ──────────────────────────────────────────────────────────────────────
+
+def _render_pdf_page(doc, page_num: int, dpi: int) -> np.ndarray:
+    matrix = fitz.Matrix(dpi / 72.0, dpi / 72.0)
+    pixmap = doc[page_num].get_pixmap(matrix=matrix, colorspace=fitz.csRGB, alpha=False)
+    img = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width, pixmap.n)
+    img_bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+    return img_bgr
+
+
+def iter_pdf_pages_as_images(pdf_path: Path, dpi: int, verbose: bool = False):
+    """Render the pages of a PDF one at a time. Yields (page_num, num_pages, BGR numpy array)."""
+    doc = fitz.open(pdf_path.as_posix())
+    try:
+        num_pages = len(doc)
+        for page_num in range(num_pages):
+            if verbose:
+                print(f'  Loading page {page_num + 1}/{num_pages}...')
+            yield page_num, num_pages, _render_pdf_page(doc, page_num, dpi)
+    finally:
+        doc.close()
+    return
+
+
 def load_pdf_pages_as_images(pdf_path: Path, dpi: int, verbose: bool = False) -> list:
     """Render every page of a PDF at the given DPI and return a list of BGR numpy arrays."""
-    doc = fitz.open(pdf_path.as_posix())
-    matrix = fitz.Matrix(dpi / 72.0, dpi / 72.0)
-    images = []
-    for page_num in range(len(doc)):
-        if verbose:
-            print(f'  Loading page {page_num + 1}/{len(doc)}...')
-        pixmap = doc[page_num].get_pixmap(matrix=matrix)
-        img = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width, pixmap.n)
-        img_bgr = cv2.cvtColor(img, cv2.COLOR_RGBA2BGR if pixmap.n == 4 else cv2.COLOR_RGB2BGR)
-        images.append(img_bgr)
-    doc.close()
+    images = [image for _, _, image in iter_pdf_pages_as_images(pdf_path, dpi, verbose)]
     return images
 
+
+def load_pdf_page_as_image(pdf_path: Path, page_num: int, dpi: int) -> np.ndarray:
+    """Render a single page of a PDF at the given DPI and return it as a BGR numpy array."""
+    doc = fitz.open(pdf_path.as_posix())
+    try:
+        image = _render_pdf_page(doc, page_num, dpi)
+    finally:
+        doc.close()
+    return image
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Quads and rectification
+# ──────────────────────────────────────────────────────────────────────
 
 def order_points(pts: np.ndarray) -> np.ndarray:
     """Return 4 points ordered as: top-left, top-right, bottom-right, bottom-left."""
@@ -48,22 +79,108 @@ def order_points(pts: np.ndarray) -> np.ndarray:
     return rect
 
 
+def rectified_size(pts: np.ndarray) -> tuple:
+    """Return (width, height) in pixels of the upright page that the quad pts is rectified to."""
+    tl, tr, br, bl = order_points(pts.astype(np.float32))
+    width = int(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl)))
+    height = int(max(np.linalg.norm(br - tr), np.linalg.norm(bl - tl)))
+    return max(width, 1), max(height, 1)
+
+
+def full_image_quad(image_shape: tuple) -> np.ndarray:
+    """Return the quad that covers the whole image."""
+    h, w = image_shape[:2]
+    return np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float32)
+
+
 def apply_perspective_transform(image: np.ndarray, pts: np.ndarray) -> np.ndarray:
     """Warp the region defined by pts into an upright rectangle."""
-    rect = order_points(pts.astype(np.float32))
-    tl, tr, br, bl = rect
-
-    max_width = int(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl)))
-    max_height = int(max(np.linalg.norm(br - tr), np.linalg.norm(bl - tl)))
-
-    dst = np.array(
-        [[0, 0], [max_width - 1, 0], [max_width - 1, max_height - 1], [0, max_height - 1]],
-        dtype=np.float32,
-    )
-    M = cv2.getPerspectiveTransform(rect, dst)
-    result = cv2.warpPerspective(image, M, (max_width, max_height))
+    result = render_page(image, pts, covers=None)
     return result
 
+
+def render_page(image: np.ndarray, quad: np.ndarray, covers: list | None = None, image_scale: float = 1.0,
+                out_scale: float = 1.0) -> np.ndarray:
+    """Rectify the page given by quad and paint its cover boxes on top.
+
+    quad and the cover boxes are in full-resolution scan coordinates. image may be a downscaled copy of the scan
+    (image_scale = its size / full size), and the result can be produced at out_scale times the full page size.
+    Both are used to make thumbnails cheaply; the defaults give the full-resolution output page.
+    """
+    rect = order_points(quad.astype(np.float32))
+    full_width, full_height = rectified_size(rect)
+    out_width = max(int(round(full_width * out_scale)), 1)
+    out_height = max(int(round(full_height * out_scale)), 1)
+
+    dst = np.array(
+        [[0, 0], [out_width - 1, 0], [out_width - 1, out_height - 1], [0, out_height - 1]],
+        dtype=np.float32,
+    )
+    M = cv2.getPerspectiveTransform(rect * image_scale, dst)
+    result = cv2.warpPerspective(image, M, (out_width, out_height))
+
+    for cover in covers or []:
+        scan_pts = (cover.points.astype(np.float32) * image_scale).reshape(-1, 1, 2)
+        page_pts = cv2.perspectiveTransform(scan_pts, M).reshape(-1, 2)
+        paint_cover(result, page_pts, cover.fill)
+    return result
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Cover boxes
+# ──────────────────────────────────────────────────────────────────────
+
+def paint_cover(image: np.ndarray, polygon: np.ndarray, fill: str = 'white') -> None:
+    """Paint polygon ((N,2) pixel coords) over image in place.
+
+    fill='white' paints pure white. fill='paper' paints a smooth gradient fitted to the paper colour found
+    just outside the polygon, so the patch blends into tinted or unevenly lit paper.
+    """
+    h, w = image.shape[:2]
+    pts = np.round(polygon).astype(np.int32)
+    if fill != 'paper':
+        cv2.fillPoly(image, [pts], (255, 255, 255))
+        return
+
+    ring_width = max(3, int(0.012 * max(h, w)))
+    x0 = max(int(pts[:, 0].min()) - ring_width, 0)
+    y0 = max(int(pts[:, 1].min()) - ring_width, 0)
+    x1 = min(int(pts[:, 0].max()) + ring_width + 1, w)
+    y1 = min(int(pts[:, 1].max()) + ring_width + 1, h)
+    if x1 <= x0 or y1 <= y0:
+        return  # polygon lies completely outside the page
+
+    crop = image[y0:y1, x0:x1]
+    inside = np.zeros(crop.shape[:2], dtype=np.uint8)
+    cv2.fillPoly(inside, [pts - np.array([x0, y0], dtype=np.int32)], 255)
+    kernel = np.ones((2 * ring_width + 1, 2 * ring_width + 1), np.uint8)
+    ring = (cv2.dilate(inside, kernel) > 0) & (inside == 0)
+
+    ring_y, ring_x = np.nonzero(ring)
+    if ring_y.size < 30:
+        crop[inside > 0] = (255, 255, 255)  # nothing around the box to sample (e.g. it covers the whole page)
+        return
+    ring_colors = crop[ring_y, ring_x].astype(np.float32)
+    # Paper is brighter than ink: keep the brighter half of the surrounding pixels
+    luminance = ring_colors.mean(axis=1)
+    keep = luminance >= np.median(luminance)
+    ring_y, ring_x, ring_colors = ring_y[keep], ring_x[keep], ring_colors[keep]
+
+    # Least-squares plane per colour channel: colour = a*x + b*y + c
+    design = np.stack([ring_x, ring_y, np.ones_like(ring_x)], axis=1).astype(np.float32)
+    coefficients, _, _, _ = np.linalg.lstsq(design, ring_colors, rcond=None)
+    in_y, in_x = np.nonzero(inside)
+    fill_colors = np.stack([in_x, in_y, np.ones_like(in_x)], axis=1).astype(np.float32) @ coefficients
+    # Never extrapolate beyond the colours actually seen around the box
+    low, high = np.percentile(ring_colors, [5, 95], axis=0)
+    fill_colors = np.clip(fill_colors, low, high)
+    crop[in_y, in_x] = np.round(fill_colors).astype(np.uint8)
+    return
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Page detection
+# ──────────────────────────────────────────────────────────────────────
 
 def find_page_quads(image: np.ndarray, verbose: bool = False, kernel_multiplier: float = 1.0) -> list:
     """
@@ -133,25 +250,62 @@ def split_spread_quad(quad: np.ndarray, image_shape: tuple | None = None) -> tup
                 np.array([ml, mr, br, bl], dtype=np.float32))
 
 
-def save_pages_as_pdf(pages: list, output_path: Path, dpi: int, jpeg_quality: int = 85,
-                      verbose: bool = False, toc: list | None = None):
+# ──────────────────────────────────────────────────────────────────────
+# PDF saving
+# ──────────────────────────────────────────────────────────────────────
+
+def compute_page_sizes_pts(sizes_px: list, dpi: int, mode: str = 'none', reference_indices: list | None = None) -> list:
+    """Return the PDF page size (width_pts, height_pts) of every output page.
+
+    sizes_px: (width, height) in pixels of every output page image.
+    mode 'none': every page keeps its own size at the given DPI.
+    mode 'width' / 'height': every page is scaled (aspect preserved) to a common width / height, which is the
+    median over the pages listed in reference_indices (all pages if None or empty). Only the page rectangle
+    changes; the image pixels are untouched.
+    """
+    pts_per_pixel = 72.0 / dpi
+    natural = [(w * pts_per_pixel, h * pts_per_pixel) for w, h in sizes_px]
+    if mode not in ('width', 'height') or not natural:
+        return natural
+
+    axis = 0 if mode == 'width' else 1
+    reference = [natural[i] for i in (reference_indices or []) if 0 <= i < len(natural)] or natural
+    target = float(np.median([size[axis] for size in reference]))
+    sizes_pts = []
+    for size in natural:
+        factor = target / size[axis]
+        sizes_pts.append((size[0] * factor, size[1] * factor))
+    return sizes_pts
+
+
+def save_pages_as_pdf(pages, output_path: Path, dpi: int, jpeg_quality: int = 85, verbose: bool = False,
+                      toc: list | None = None, page_sizes_pts: list | None = None, progress_callback=None):
     """Encode each BGR page image and embed it into a properly-sized PDF page.
 
+    pages: any iterable of BGR images (a generator keeps only one page in memory at a time).
     toc: optional fitz TOC list [[level, title, 1-based-page-num], ...] for chapter bookmarks.
+    page_sizes_pts: optional (width_pts, height_pts) per page; by default each page is sized from its pixels and dpi.
+    progress_callback: optional function called with the number of pages written so far.
     """
     doc = fitz.open()
     pts_per_pixel = 72.0 / dpi
     for i, page_img in enumerate(pages):
         if verbose:
-            print(f'  Adding page {i + 1}/{len(pages)} to output PDF...')
+            print(f'  Adding page {i + 1} to output PDF...')
         h, w = page_img.shape[:2]
-        page_w_pts = w * pts_per_pixel
-        page_h_pts = h * pts_per_pixel
+        if page_sizes_pts is not None:
+            page_w_pts, page_h_pts = page_sizes_pts[i]
+        else:
+            page_w_pts = w * pts_per_pixel
+            page_h_pts = h * pts_per_pixel
         pdf_page = doc.new_page(width=page_w_pts, height=page_h_pts)
         _, encoded = cv2.imencode('.jpg', page_img, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
         pdf_page.insert_image(fitz.Rect(0, 0, page_w_pts, page_h_pts), stream=encoded.tobytes())
+        if progress_callback is not None:
+            progress_callback(i + 1)
     if toc:
         doc.set_toc(toc)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(output_path.as_posix())
     doc.close()
     return

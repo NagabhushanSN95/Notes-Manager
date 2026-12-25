@@ -1,6 +1,10 @@
 """
-Background QThread that loads and processes scanned PDF pages, emitting
+Background QThreads for the BookScan2PDF GUI.
+
+PageProcessor renders and processes the scans of one source PDF, emitting
 results as each scan completes so the review UI can open immediately.
+SessionLoader re-renders the scans of every source of a saved session and
+rebuilds its pages.
 """
 
 import argparse
@@ -12,8 +16,8 @@ from pathlib import Path
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from DataStructures import ProcessingConfig, PageInfo
-from Processing import load_pdf_pages_as_images, find_page_quads, split_spread_quad
+from DataStructures import ProcessingConfig, PageInfo, reconstruct_pages
+from Processing import iter_pdf_pages_as_images, find_page_quads, split_spread_quad, full_image_quad
 
 this_filepath = Path(__file__)
 this_filename = this_filepath.stem
@@ -21,7 +25,7 @@ root_dirpath = this_filepath.parent.parent
 
 
 class PageProcessor(QThread):
-    """Processes scanned PDF pages in the background, one scan at a time.
+    """Processes the scans of one source PDF in the background, one scan at a time.
 
     Emits scan_processed after each scan so the UI can display results
     without waiting for the whole PDF to be processed.
@@ -32,28 +36,39 @@ class PageProcessor(QThread):
     all_done = pyqtSignal()
     error_occurred = pyqtSignal(str)
 
-    def __init__(self, config: ProcessingConfig):
+    def __init__(self, config: ProcessingConfig, source_index: int = 0):
         super().__init__()
         self._config = config
+        self._source_index = source_index
+
+    def config(self) -> ProcessingConfig:
+        return self._config
 
     def run(self):
         try:
             self._process()
         except Exception as e:
+            if self._config.verbose:
+                traceback.print_exc()
             self.error_occurred.emit(str(e))
         return
 
     def _process(self):
         config = self._config
-        raw_scans = load_pdf_pages_as_images(config.input_pdf_path, dpi=config.dpi, verbose=config.verbose)
-        total = len(raw_scans)
-        kernel_multiplier = config.detection_sensitivity / 5.0
+        source = config.sources[self._source_index]
+        kernel_multiplier = source.detection_sensitivity / 5.0
+        total = 0
 
-        for i, raw_scan in enumerate(raw_scans):
+        for i, total, raw_scan in iter_pdf_pages_as_images(source.pdf_path, dpi=config.dpi, verbose=config.verbose):
+            if self.isInterruptionRequested():
+                return
             self.progress_updated.emit(i, total)
-            oriented = config.orientation.apply(raw_scan)
-            quads = find_page_quads(oriented, verbose=config.verbose, kernel_multiplier=kernel_multiplier)
-            page_quads = self._resolve_quads(oriented, quads, config.pages_per_scan)
+            oriented = source.orientation.apply(raw_scan)
+            if source.pre_cropped:
+                quads = []  # the scan is already the page: no detection, the full image is used
+            else:
+                quads = find_page_quads(oriented, verbose=config.verbose, kernel_multiplier=kernel_multiplier)
+            page_quads = self._resolve_quads(oriented, quads, source.pages_per_scan)
             pages = self._build_page_infos(i, oriented, page_quads)
             self.scan_processed.emit(i, pages)
 
@@ -63,17 +78,14 @@ class PageProcessor(QThread):
 
     def _resolve_quads(self, oriented: np.ndarray, quads: list, pages_per_scan: int) -> list:
         """Return the list of quads to use for this scan based on detection results."""
-        h, w = oriented.shape[:2]
         if pages_per_scan == 1:
             if len(quads) >= 1:
                 return [quads[0]]
-            full = np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float32)
-            return [full]
+            return [full_image_quad(oriented.shape)]
 
         # pages_per_scan == 2 — pass image_shape so split direction matches orientation
         if len(quads) == 0:
-            full = np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float32)
-            return list(split_spread_quad(full, oriented.shape))
+            return list(split_spread_quad(full_image_quad(oriented.shape), oriented.shape))
         if len(quads) == 1:
             return list(split_spread_quad(quads[0], oriented.shape))
         return quads[:2]
@@ -88,8 +100,50 @@ class PageProcessor(QThread):
                 oriented_scan=oriented,
                 quad=quad.copy(),
                 sibling_quad=sibling.copy() if sibling is not None else None,
+                source_index=self._source_index,
             ))
         return pages
+
+
+class SessionLoader(QThread):
+    """Re-renders the scans of every source of a saved session and rebuilds its PageInfo objects."""
+
+    progress_updated = pyqtSignal(str)  # human-readable status text
+    loaded = pyqtSignal(list)  # list[PageInfo], in saved order
+    error_occurred = pyqtSignal(str)
+
+    def __init__(self, config: ProcessingConfig, page_dicts: list):
+        super().__init__()
+        self._config = config
+        self._page_dicts = page_dicts
+
+    def config(self) -> ProcessingConfig:
+        return self._config
+
+    def run(self):
+        try:
+            self._load()
+        except Exception as e:
+            if self._config.verbose:
+                traceback.print_exc()
+            self.error_occurred.emit(str(e))
+        return
+
+    def _load(self):
+        config = self._config
+        oriented_scans_by_source = []
+        for source_index, source in enumerate(config.sources):
+            oriented_scans = []
+            for i, total, raw_scan in iter_pdf_pages_as_images(source.pdf_path, dpi=config.dpi, verbose=config.verbose):
+                if self.isInterruptionRequested():
+                    return
+                self.progress_updated.emit(f'Loading source {source_index + 1} of {len(config.sources)}: '
+                                           f'scan {i + 1} of {total}…')
+                oriented_scans.append(source.orientation.apply(raw_scan))
+            oriented_scans_by_source.append(oriented_scans)
+        pages = reconstruct_pages(self._page_dicts, oriented_scans_by_source)
+        self.loaded.emit(pages)
+        return
 
 
 def main():

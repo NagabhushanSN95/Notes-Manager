@@ -25,7 +25,7 @@ def main():
     args = parse_args()
     app = QApplication(sys.argv)
     app.setApplicationName('BookScan2PDF')
-    window = SetupWindow()
+    window = SetupWindow(verbose=args.verbose)
     window.show()
     sys.exit(app.exec())
     return
